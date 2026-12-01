@@ -519,10 +519,46 @@ async function bookConsult(config, body = {}) {
   };
 }
 
-function deliveryMethodForService(serviceKey) {
+function preferredDeliveryMethodForService(serviceKey) {
   if (serviceKey === 'in_office_consult') return 'IN_PERSON';
   if (serviceKey === 'first_session_100') return 'IN_PERSON';
   return 'VIDEO';
+}
+
+async function resolveDeliveryMethod(
+  config,
+  { serviceId, locationId, serviceKey, override }
+) {
+  if (override) return String(override).toUpperCase();
+  const preferred = preferredDeliveryMethodForService(serviceKey);
+  try {
+    const data = await blvd.adminExecute(
+      config,
+      `query($id: ID!, $loc: ID!) {
+        service(id: $id) {
+          deliveryMethods(locationId: $loc)
+        }
+      }`,
+      { id: serviceId, loc: locationId }
+    );
+    const allowed = data.data?.service?.deliveryMethods || [];
+    if (allowed.includes(preferred)) return preferred;
+    if (preferred === 'VIDEO' && allowed.includes('IN_PERSON')) {
+      log.warn(
+        'Admin book: VIDEO not enabled for service at location; using IN_PERSON',
+        { serviceId, locationId, allowed }
+      );
+      return 'IN_PERSON';
+    }
+    if (allowed[0]) return allowed[0];
+  } catch (err) {
+    log.warn('deliveryMethods lookup failed; using preferred', {
+      serviceId,
+      error: err.message,
+      preferred,
+    });
+  }
+  return preferred;
 }
 
 async function bookConsultAdminExactTime(
@@ -568,8 +604,12 @@ async function bookConsultAdminExactTime(
   }
 
   const dryRun = body.dryRun === true || body.availabilityOnly === true;
-  const deliveryMethod =
-    body.deliveryMethod || deliveryMethodForService(serviceKey);
+  const deliveryMethod = await resolveDeliveryMethod(config, {
+    serviceId,
+    locationId,
+    serviceKey,
+    override: body.deliveryMethod,
+  });
 
   if (dryRun) {
     return {

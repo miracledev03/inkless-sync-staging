@@ -23,30 +23,52 @@
       "label": "Jeff Garnett",
       "hsOwnerEmails": [],
       "hsOwnerIds": [],
-      "namePatterns": ["Jeff Garnett", "Jeff"],
-      "blvdStaffId": ""
+      "namePatterns": [
+        "Jeff Garnett",
+        "Jeff"
+      ],
+      "blvdStaffId": "urn:blvd:Staff:a755805c-a95e-4350-a0c2-4143b867d7bb"
     },
     {
-      "label": "Josh",
+      "label": "Josh Alvarez",
       "hsOwnerEmails": [],
       "hsOwnerIds": [],
-      "namePatterns": ["Josh"],
-      "blvdStaffId": ""
+      "namePatterns": [
+        "Josh Alvarez",
+        "Josh"
+      ],
+      "blvdStaffId": "urn:blvd:Staff:470e5804-a520-40c6-affe-2e8516d0517f"
     }
   ],
   "outcomes": {
     "completed": {
-      "hsValues": ["COMPLETED", "Completed", "completed"],
+      "hsValues": [
+        "COMPLETED",
+        "Completed",
+        "completed"
+      ],
       "blvdState": "Final",
       "cancelReason": null
     },
     "no_show": {
-      "hsValues": ["NO_SHOW", "No show", "No Show", "no_show"],
+      "hsValues": [
+        "NO_SHOW",
+        "No show",
+        "No Show",
+        "no_show"
+      ],
       "blvdState": "Cancelled",
       "cancelReason": "Client did not show up"
     },
     "canceled": {
-      "hsValues": ["CANCELED", "CANCELLED", "Canceled", "Cancelled", "canceled", "cancelled"],
+      "hsValues": [
+        "CANCELED",
+        "CANCELLED",
+        "Canceled",
+        "Cancelled",
+        "canceled",
+        "cancelled"
+      ],
       "blvdState": "Cancelled",
       "cancelReason": null
     }
