@@ -125,7 +125,7 @@ function resolveStaffId(opts = {}) {
     }
   }
 
-  // Staging default Joey
+  // Staging default Joey (only when present in this env's staff map)
   const joeyRow = staffRows.find((r) =>
     /Joey|Joseph Rios|42e5b97d-7c6a-4d90-ba3d-908994ef205d/i.test(
       `${r.label || ''} ${(r.namePatterns || []).join(' ')} ${r.blvdStaffId || ''}`
@@ -135,6 +135,18 @@ function resolveStaffId(opts = {}) {
     let id = String(joeyRow.blvdStaffId);
     if (!id.startsWith('urn:blvd:Staff:')) id = `urn:blvd:Staff:${id}`;
     return { staffId: id, source: 'sandbox_joey_default' };
+  }
+
+  // Never fall back to sandbox UUID when this env has configured staff rows
+  const firstMapped = staffRows.find((r) => r.blvdStaffId);
+  if (firstMapped?.blvdStaffId) {
+    let id = String(firstMapped.blvdStaffId);
+    if (!id.startsWith('urn:blvd:Staff:')) id = `urn:blvd:Staff:${id}`;
+    return {
+      staffId: id,
+      source: 'first_staff_map',
+      row: firstMapped.label || null,
+    };
   }
 
   return {
