@@ -507,8 +507,55 @@ function ymdAddDays(ymdStr, days) {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+async function resolveAppointmentTimezone(config, existing, bodyTz) {
+  if (bodyTz) return String(bodyTz);
+  if (existing?.location?.tz) return String(existing.location.tz);
+  const locationId = existing?.locationId || existing?.location?.id;
+  if (locationId) {
+    try {
+      const locs = await blvd.listLocations(config);
+      const hit = locs.find((l) => l.id === locationId);
+      if (hit?.tz) return String(hit.tz);
+    } catch (err) {
+      log.warn('4.2.1 reschedule location tz lookup failed', {
+        locationId,
+        error: err.message,
+      });
+    }
+  }
+  return 'America/New_York';
+}
+
+async function resolveRescheduleDeliveryMethod(config, { serviceId, locationId }) {
+  try {
+    const data = await blvd.adminExecute(
+      config,
+      `query($id: ID!, $loc: ID!) {
+        service(id: $id) {
+          deliveryMethods(locationId: $loc)
+        }
+      }`,
+      { id: serviceId, loc: locationId }
+    );
+    const allowed = data.data?.service?.deliveryMethods || [];
+    if (allowed.includes('VIDEO')) return 'VIDEO';
+    if (allowed.includes('IN_PERSON')) return 'IN_PERSON';
+    if (allowed[0]) return String(allowed[0]);
+  } catch (err) {
+    log.warn('4.2.1 reschedule deliveryMethods lookup failed', {
+      serviceId,
+      locationId,
+      error: err.message,
+    });
+  }
+  return 'IN_PERSON';
+}
+
 /**
- * Meeting reschedule → Boulevard appointmentReschedule (same consultant/service).
+ * Meeting reschedule → Boulevard.
+ * Default: Admin exact-time (cancel old + createAdminBooking at new HubSpot time).
+ * That matches Virtual EN with "Bookable online" off (Precision Scheduling empty).
+ * Legacy Precision path: pass bookingMode=client_cart / forceClientCart / bookableTimeId.
  */
 async function processMeetingRescheduled(config, body = {}) {
   const meetingId = pickMeetingId(body);
@@ -546,13 +593,182 @@ async function processMeetingRescheduled(config, body = {}) {
     throw err;
   }
 
-  const tz =
-    body.tz ||
-    existing.location?.tz ||
-    'America/Los_Angeles';
-  const localStart = startTime
-    ? toLocationLocalNaive(startTime, tz)
-    : null;
+  const usePrecision =
+    body.bookableTimeId ||
+    body.forceClientCart === true ||
+    String(body.bookingMode || '').toLowerCase() === 'client_cart';
+
+  const tz = await resolveAppointmentTimezone(config, existing, body.tz);
+  const localStart = startTime ? toLocationLocalNaive(startTime, tz) : null;
+
+  // --- Admin exact-time (default; works with Bookable online off) ---
+  if (!usePrecision) {
+    if (!localStart || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(localStart)) {
+      const err = new Error(
+        `Could not parse startTime for Admin reschedule: ${startTime}`
+      );
+      err.code = 'MISSING_START';
+      throw err;
+    }
+
+    const locationId = existing.locationId || existing.location?.id;
+    const clientId = existing.clientId || existing.client?.id;
+    const svc =
+      (existing.appointmentServices || []).find((s) => s.service?.id) ||
+      (existing.appointmentServices || [])[0];
+    const serviceId = svc?.serviceId || svc?.service?.id;
+    const staffId =
+      body.staffId ||
+      body.blvdStaffId ||
+      svc?.staff?.id ||
+      null;
+
+    if (!locationId || !clientId || !serviceId || !staffId) {
+      const err = new Error(
+        'Admin reschedule needs location, client, service, and staff on the existing appointment'
+      );
+      err.code = 'MISSING_ADMIN_RESCHEDULE_INPUT';
+      err.details = { locationId, clientId, serviceId, staffId };
+      throw err;
+    }
+
+    const deliveryMethod =
+      body.deliveryMethod ||
+      (await resolveRescheduleDeliveryMethod(config, { serviceId, locationId }));
+
+    if (body.dryRun === true) {
+      return {
+        action: 'would_reschedule',
+        feature: '4.2.1',
+        phase: 'C',
+        bookingMode: 'admin_exact_time',
+        contactId,
+        meetingId: meetingId ? String(meetingId) : null,
+        appointmentId,
+        previousStartAt: existing.startAt,
+        startTime: localStart,
+        localStart,
+        tz,
+        locationId,
+        clientId,
+        serviceId,
+        staffId,
+        deliveryMethod,
+        hint: 'Pass dryRun=false to cancel+Admin-book at this exact HubSpot time',
+      };
+    }
+
+    const adminBook = await blvd.createAdminBooking(config, {
+      locationId,
+      clientId,
+      serviceId,
+      staffId,
+      startTime: localStart,
+      deliveryMethod,
+      bookWithStaffId: staffId,
+      notes:
+        body.clientMessage ||
+        `Rescheduled via HubSpot Meeting${
+          meetingId ? ` ${meetingId}` : ''
+        } (Inkless 4.2.1 Admin exact-time)`,
+      notifyClient: body.notifyClient === true,
+    });
+    const newAppointmentId = adminBook.appointmentId || null;
+    if (!newAppointmentId) {
+      const err = new Error(
+        'Admin reschedule booked but returned no new appointment id'
+      );
+      err.code = 'BOOKING_CREATE_FAILED';
+      err.warnings = adminBook.warnings || [];
+      throw err;
+    }
+
+    let cancelledOld = null;
+    try {
+      cancelledOld = await blvd.cancelAppointment(config, {
+        id: appointmentId,
+        reason: 'CLIENT_CANCEL',
+        notes: `Superseded by HubSpot Meeting reschedule${
+          meetingId ? ` ${meetingId}` : ''
+        } → ${newAppointmentId}`,
+        notifyClient: false,
+      });
+    } catch (err) {
+      log.warn('4.2.1 admin reschedule: cancel old appointment failed', {
+        oldAppointmentId: appointmentId,
+        newAppointmentId,
+        error: err.message,
+      });
+    }
+
+    let meetingStamp = null;
+    if (meetingId) {
+      meetingStamp = await stampMeetingAppointment(
+        config,
+        meetingId,
+        newAppointmentId
+      );
+    }
+
+    let hubspot = null;
+    try {
+      const created = await processAppointmentWebhook(config, {
+        eventType: 'APPOINTMENT_CREATED',
+        payload: { resourceId: newAppointmentId },
+        forceOrigin: ORIGIN.HUBSPOT,
+      });
+      let cancelledHs = null;
+      try {
+        cancelledHs = await processAppointmentWebhook(config, {
+          eventType: 'APPOINTMENT_CANCELLED',
+          payload: { resourceId: appointmentId },
+          forceOrigin: ORIGIN.HUBSPOT,
+        });
+      } catch (err) {
+        cancelledHs = { error: err.message };
+      }
+      hubspot = { created, cancelled: cancelledHs };
+    } catch (err) {
+      log.warn('4.2.1 admin reschedule HS sync deferred', {
+        newAppointmentId,
+        error: err.message,
+      });
+      hubspot = { error: err.message };
+    }
+
+    log.info('4.2.1 meeting rescheduled (admin exact-time)', {
+      contactId,
+      meetingId: meetingId ? String(meetingId) : null,
+      from: existing.startAt,
+      to: adminBook.appointment?.startAt || localStart,
+      oldAppointmentId: appointmentId,
+      newAppointmentId,
+    });
+
+    return {
+      action: 'rescheduled',
+      feature: '4.2.1',
+      phase: 'C',
+      bookingMode: 'admin_exact_time',
+      contactId,
+      meetingId: meetingId ? String(meetingId) : null,
+      appointmentId: newAppointmentId,
+      previousAppointmentId: appointmentId,
+      previousStartAt: existing.startAt,
+      startAt: adminBook.appointment?.startAt || localStart,
+      localStart,
+      tz,
+      deliveryMethod,
+      staffId,
+      warnings: adminBook.warnings || [],
+      cancelledOld,
+      meetingStamp,
+      appointment: adminBook.appointment,
+      hubspot,
+    };
+  }
+
+  // --- Legacy Precision Scheduling path ---
   const searchDate =
     localDateFromStart(startTime, tz) ||
     (/^\d{4}-\d{2}-\d{2}/.test(String(localStart || ''))
@@ -610,6 +826,7 @@ async function processMeetingRescheduled(config, body = {}) {
       action: 'would_reschedule',
       feature: '4.2.1',
       phase: 'C',
+      bookingMode: 'client_cart',
       contactId,
       meetingId: meetingId ? String(meetingId) : null,
       appointmentId,
@@ -655,6 +872,7 @@ async function processMeetingRescheduled(config, body = {}) {
     action: 'rescheduled',
     feature: '4.2.1',
     phase: 'C',
+    bookingMode: 'client_cart',
     contactId,
     meetingId: meetingId ? String(meetingId) : null,
     appointmentId,
